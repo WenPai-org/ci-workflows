@@ -1,0 +1,147 @@
+name: Reusable Chinese Changelog (Conventional Commits)
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: 'Release tag (default: current ref name)'
+        required: false
+        type: string
+        default: ''
+      output_file:
+        description: 'Output changelog markdown path'
+        required: false
+        type: string
+        default: 'CHANGELOG.md'
+      create_release:
+        description: 'Update or create Forgejo release body with generated notes'
+        required: false
+        type: boolean
+        default: true
+
+jobs:
+  changelog:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Generate grouped Chinese changelog
+        id: gen
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          OUTPUT_FILE: ${{ inputs.output_file }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          PREV_TAG="$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)"
+          RANGE="${PREV_TAG:+${PREV_TAG}..}${TAG}"
+
+          python3 - "$TAG" "$RANGE" "$OUTPUT_FILE" <<'PY'
+          import subprocess, sys, re, datetime
+
+          tag, rev_range, out_file = sys.argv[1], sys.argv[2], sys.argv[3]
+          fmt = "%h%x1f%s%x1f%an"
+          cmd = ["git", "log", "--no-merges", f"--pretty=format:{fmt}", rev_range]
+          raw = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL).strip()
+
+          groups = [
+              ("feat", "新增功能"),
+              ("fix", "问题修复"),
+              ("perf", "性能优化"),
+              ("refactor", "代码重构"),
+              ("docs", "文档更新"),
+              ("chore", "构建与维护"),
+              ("other", "其他变更"),
+          ]
+          buckets = {k: [] for k, _ in groups}
+          pattern = re.compile(r'^(feat|fix|perf|refactor|docs|chore|ci|build|style|test)(?:\(([^)]+)\))?(!)?:\s*(.+)$', re.I)
+
+          for line in raw.splitlines():
+              if not line.strip():
+                  continue
+              parts = line.split("\x1f")
+              if len(parts) < 3:
+                  continue
+              sha, subj, author = parts[0], parts[1], parts[2]
+              m = pattern.match(subj)
+              if m:
+                  ctype = m.group(1).lower()
+                  scope = f"**{m.group(2)}**: " if m.group(2) else ""
+                  breaking = "[破坏性变更] " if m.group(3) else ""
+                  msg = m.group(4)
+                  key = ctype if ctype in buckets else "chore"
+                  buckets[key].append(f"- {breaking}{scope}{msg} (`{sha}`)")
+              else:
+                  buckets["other"].append(f"- {subj} (`{sha}`)")
+
+          today = datetime.date.today().isoformat()
+          lines = [f"## {tag} ({today})", ""]
+          for key, title in groups:
+              if buckets[key]:
+                  lines.append(f"### {title}")
+                  lines.extend(buckets[key])
+                  lines.append("")
+
+          notes = "\n".join(lines).strip() + "\n"
+          with open("/tmp/release-notes.md", "w", encoding="utf-8") as f:
+              f.write(notes)
+
+          existing = ""
+          try:
+              with open(out_file, "r", encoding="utf-8") as f:
+                  existing = f.read()
+          except FileNotFoundError:
+              existing = "# 更新日志\n\n"
+
+          if f"## {tag} " not in existing:
+              header = "# 更新日志\n\n"
+              body = existing[len(header):] if existing.startswith(header) else existing
+              with open(out_file, "w", encoding="utf-8") as f:
+                  f.write(header + notes + "\n" + body.lstrip())
+
+          print(notes)
+          PY
+
+      - name: Publish release notes to Forgejo Release
+        if: ${{ inputs.create_release && startsWith(github.ref, 'refs/tags/') }}
+        env:
+          FORGEJO_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.error
+
+          api = os.environ["GITHUB_API_URL"].rstrip("/")
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["FORGEJO_TOKEN"]
+          tag = os.environ["TAG"]
+          notes = open("/tmp/release-notes.md", encoding="utf-8").read()
+
+          headers = {
+              "Authorization": f"token {token}",
+              "Content-Type": "application/json",
+          }
+          get_url = f"{api}/repos/{repo}/releases/tags/{tag}"
+          try:
+              req = urllib.request.Request(get_url, headers=headers)
+              with urllib.request.urlopen(req, timeout=20) as r:
+                  rel = json.loads(r.read())
+              patch_url = f"{api}/repos/{repo}/releases/{rel['id']}"
+              data = json.dumps({"body": notes}).encode()
+              req = urllib.request.Request(patch_url, data=data, headers=headers, method="PATCH")
+              with urllib.request.urlopen(req, timeout=20) as r:
+                  print("Updated release:", r.status)
+          except urllib.error.HTTPError as e:
+              if e.code == 404:
+                  post_url = f"{api}/repos/{repo}/releases"
+                  data = json.dumps({"tag_name": tag, "name": tag, "body": notes}).encode()
+                  req = urllib.request.Request(post_url, data=data, headers=headers, method="POST")
+                  with urllib.request.urlopen(req, timeout=20) as r:
+                      print("Created release:", r.status)
+              else:
+                  raise
+          PY
