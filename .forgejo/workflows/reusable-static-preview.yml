@@ -1,0 +1,147 @@
+name: Reusable PR Static Prototype Preview
+
+on:
+  workflow_call:
+    inputs:
+      source_dir:
+        description: 'Directory containing static HTML/CSS/JS prototype files'
+        required: true
+        type: string
+      entry_file:
+        description: 'Primary entry HTML file relative to source_dir'
+        required: false
+        type: string
+        default: 'index.html'
+      package_name:
+        description: 'Generic package name for preview bundle'
+        required: false
+        type: string
+        default: 'static-preview'
+      preview_base_url:
+        description: 'Optional isolated static preview domain (e.g. https://preview.example.com) — never use feicode.com same-origin for untrusted HTML'
+        required: false
+        type: string
+        default: ''
+
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Package static prototype & inspect HTML entrypoints
+        id: pack
+        env:
+          SOURCE_DIR: ${{ inputs.source_dir }}
+          ENTRY_FILE: ${{ inputs.entry_file }}
+        run: |
+          set -euo pipefail
+          if [ ! -d "$SOURCE_DIR" ]; then
+            echo "source_dir not found: $SOURCE_DIR" >&2
+            exit 1
+          fi
+          SHORT_SHA="${GITHUB_SHA:0:8}"
+          PR_NUM="$(python3 -c 'import json,os; ev=json.load(open(os.environ["GITHUB_EVENT_PATH"])); print(ev.get("pull_request",{}).get("number",""))' 2>/dev/null || true)"
+          SLUG="${PR_NUM:+pr-${PR_NUM}}"
+          SLUG="${SLUG:-branch-${GITHUB_REF_NAME//\//-}}"
+          ARCHIVE="/tmp/preview-${SLUG}-${SHORT_SHA}.tar.gz"
+          tar -czf "$ARCHIVE" -C "$SOURCE_DIR" .
+          SIZE="$(du -h "$ARCHIVE" | awk '{print $1}')"
+          HTML_LIST="$(cd "$SOURCE_DIR" && find . -maxdepth 3 -name '*.html' | sed 's|^\./||' | sort | head -n 20)"
+          {
+            echo "slug=${SLUG}"
+            echo "pr_num=${PR_NUM}"
+            echo "short_sha=${SHORT_SHA}"
+            echo "archive=${ARCHIVE}"
+            echo "size=${SIZE}"
+          } >> "$GITHUB_OUTPUT"
+          printf '%s\n' "$HTML_LIST" > /tmp/preview-html-list.txt
+
+      - name: Upload preview bundle to Forgejo Generic Packages
+        env:
+          FORGEJO_TOKEN: ${{ github.token }}
+          PKG_NAME: ${{ inputs.package_name }}
+          SLUG: ${{ steps.pack.outputs.slug }}
+          SHORT_SHA: ${{ steps.pack.outputs.short_sha }}
+          ARCHIVE: ${{ steps.pack.outputs.archive }}
+        run: |
+          set -euo pipefail
+          OWNER="${GITHUB_REPOSITORY%%/*}"
+          REPO="${GITHUB_REPOSITORY#*/}"
+          VER="${SLUG}-${SHORT_SHA}"
+          FILE="$(basename "$ARCHIVE")"
+          UPLOAD_URL="${GITHUB_SERVER_URL}/api/packages/${OWNER}/generic/${PKG_NAME}-${REPO}/${VER}/${FILE}"
+          curl --fail -sS -X PUT \
+            -H "Authorization: token ${FORGEJO_TOKEN}" \
+            --upload-file "$ARCHIVE" \
+            "$UPLOAD_URL"
+          echo "Uploaded preview archive: $UPLOAD_URL"
+
+      - name: Post or update PR preview summary comment
+        if: ${{ steps.pack.outputs.pr_num != '' }}
+        env:
+          FORGEJO_TOKEN: ${{ github.token }}
+          PR_NUM: ${{ steps.pack.outputs.pr_num }}
+          SLUG: ${{ steps.pack.outputs.slug }}
+          SHORT_SHA: ${{ steps.pack.outputs.short_sha }}
+          SIZE: ${{ steps.pack.outputs.size }}
+          PKG_NAME: ${{ inputs.package_name }}
+          SOURCE_DIR: ${{ inputs.source_dir }}
+          ENTRY_FILE: ${{ inputs.entry_file }}
+          PREVIEW_BASE_URL: ${{ inputs.preview_base_url }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, urllib.request
+
+          api = os.environ["GITHUB_API_URL"].rstrip("/")
+          server = os.environ["GITHUB_SERVER_URL"].rstrip("/")
+          repo = os.environ["GITHUB_REPOSITORY"]
+          owner, repo_name = repo.split("/", 1)
+          token = os.environ["FORGEJO_TOKEN"]
+          pr_num = os.environ["PR_NUM"]
+          slug = os.environ["SLUG"]
+          sha = os.environ["SHORT_SHA"]
+          size = os.environ["SIZE"]
+          pkg = f"{os.environ['PKG_NAME']}-{repo_name}"
+          ver = f"{slug}-{sha}"
+          archive_name = f"preview-{ver}.tar.gz"
+          pkg_url = f"{server}/{owner}/-/packages/generic/{pkg}/{ver}"
+          dl_url = f"{server}/api/packages/{owner}/generic/{pkg}/{ver}/{archive_name}"
+          base_url = os.environ.get("PREVIEW_BASE_URL", "").rstrip("/")
+          entry = os.environ.get("ENTRY_FILE", "index.html").lstrip("/")
+
+          html_files = [l.strip() for l in open("/tmp/preview-html-list.txt", encoding="utf-8") if l.strip()]
+          marker = "<!-- feicode-static-preview -->"
+          lines = [
+              marker,
+              f"### 静态原型预览包已生成（`{sha}`）",
+              "",
+              f"- 目录：`{os.environ['SOURCE_DIR']}`（压缩包大小 `{size}`）",
+              f"- 预览包页面：[查看 Forgejo Package]({pkg_url})",
+              f"- 直接下载：[`{archive_name}`]({dl_url})",
+          ]
+          if base_url:
+              lines.append(f"- 隔离域在线预览：[{base_url}/{repo_name}/{slug}/{entry}]({base_url}/{repo_name}/{slug}/{entry})")
+          if html_files:
+              lines.append("")
+              lines.append("包含 HTML 入口：")
+              for h in html_files[:15]:
+                  lines.append(f"- `{h}`")
+          body = "\n".join(lines) + "\n"
+
+          headers = {"Authorization": f"token {token}", "Content-Type": "application/json"}
+          list_url = f"{api}/repos/{repo}/issues/{pr_num}/comments"
+          req = urllib.request.Request(list_url, headers=headers)
+          with urllib.request.urlopen(req, timeout=20) as r:
+              comments = json.loads(r.read())
+          existing = next((c for c in comments if marker in (c.get("body") or "")), None)
+          if existing:
+              url = f"{api}/repos/{repo}/issues/comments/{existing['id']}"
+              req = urllib.request.Request(url, data=json.dumps({"body": body}).encode(), headers=headers, method="PATCH")
+          else:
+              req = urllib.request.Request(list_url, data=json.dumps({"body": body}).encode(), headers=headers, method="POST")
+          with urllib.request.urlopen(req, timeout=20) as r:
+              print("PR comment status:", r.status)
+          PY
