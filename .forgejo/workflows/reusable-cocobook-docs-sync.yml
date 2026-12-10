@@ -1,0 +1,132 @@
+# 可复用工作流：代码仓库 Markdown 文档自动同步至可书文档（docs.cocobook.com / BookStack）
+# 适用场景：打 Tag 发版或 docs/ 合并 main 时自动刷新对应书本章节，零手工复制粘贴
+name: Reusable CocoBook Docs Sync
+
+on:
+  workflow_call:
+    inputs:
+      runs_on:
+        description: "Runner 标签（默认 ubuntu-latest）"
+        required: false
+        type: string
+        default: "ubuntu-latest"
+      book_slug:
+        description: "可书文档目标书本 slug（必填，如 wpslug / feicode / motusnap）"
+        required: true
+        type: string
+      docs_dir:
+        description: "仓内 Markdown 文档目录（默认 docs）"
+        required: false
+        type: string
+        default: "docs"
+      include_readme:
+        description: "是否同步仓库根目录 README.md 为概览页（默认 false）"
+        required: false
+        type: boolean
+        default: false
+      bookstack_url:
+        description: "BookStack 站点根地址（默认 https://docs.cocobook.com）"
+        required: false
+        type: string
+        default: "https://docs.cocobook.com"
+      dry_run:
+        description: "仅预检匹配与差异，不执行远端写入（默认 false）"
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      BOOKSTACK_TOKEN_ID:
+        description: "BookStack API Token ID"
+        required: true
+      BOOKSTACK_TOKEN_SECRET:
+        description: "BookStack API Token Secret"
+        required: true
+
+jobs:
+  sync-docs:
+    runs-on: ${{ inputs.runs_on }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Sync Markdown docs to CocoBook (BookStack)
+        env:
+          BOOKSTACK_URL: ${{ inputs.bookstack_url }}
+          BOOK_SLUG: ${{ inputs.book_slug }}
+          DOCS_DIR: ${{ inputs.docs_dir }}
+          INCLUDE_README: ${{ inputs.include_readme }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          BS_ID: ${{ secrets.BOOKSTACK_TOKEN_ID }}
+          BS_SECRET: ${{ secrets.BOOKSTACK_TOKEN_SECRET }}
+          REPO_FULL: ${{ github.repository }}
+          REF_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, re, sys, urllib.request, urllib.parse
+
+          base = os.environ["BOOKSTACK_URL"].rstrip("/")
+          slug = os.environ["BOOK_SLUG"].strip()
+          docs_dir = pathlib.Path(os.environ["DOCS_DIR"])
+          include_readme = os.environ.get("INCLUDE_README", "false").lower() == "true"
+          dry_run = os.environ.get("DRY_RUN", "false").lower() == "true"
+          auth = f"Token {os.environ['BS_ID']}:{os.environ['BS_SECRET']}"
+          repo = os.environ["REPO_FULL"]
+          ref = os.environ["REF_NAME"]
+          sha = os.environ["COMMIT_SHA"][:10]
+
+          def api(method, path, payload=None):
+              url = f"{base}/api{path}"
+              data = json.dumps(payload).encode("utf-8") if payload is not None else None
+              req = urllib.request.Request(url, data=data, method=method)
+              req.add_header("Authorization", auth)
+              req.add_header("Accept", "application/json")
+              if data is not None:
+                  req.add_header("Content-Type", "application/json")
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          files = []
+          if include_readme and pathlib.Path("README.md").is_file():
+              files.append(("概览（README）", pathlib.Path("README.md")))
+          if docs_dir.is_dir():
+              for p in sorted(docs_dir.glob("*.md")):
+                  text = p.read_text(encoding="utf-8", errors="replace")
+                  m = re.search(r"^#\s+(.+)$", text, re.M)
+                  title = m.group(1).strip() if m else p.stem
+                  files.append((title, p))
+
+          if not files:
+              print(f"No Markdown files found in {docs_dir} (include_readme={include_readme}); nothing to sync.")
+              sys.exit(0)
+
+          books = api("GET", f"/books?filter[slug]={urllib.parse.quote(slug)}")
+          matches = books.get("data", [])
+          if not matches:
+              print(f"ERROR: Book slug '{slug}' not found on {base}", file=sys.stderr)
+              sys.exit(1)
+          book_id = matches[0]["id"]
+          detail = api("GET", f"/books/{book_id}")
+          existing = {}
+          for item in detail.get("contents", []):
+              if item.get("type") == "page":
+                  existing[item["name"].strip()] = item["id"]
+
+          footer = f"\n\n---\n> 源码自动同步：{repo} @ `{ref}` (`{sha}`)\n"
+          synced = 0
+          for title, fp in files:
+              md = fp.read_text(encoding="utf-8", errors="replace").rstrip() + footer
+              page_id = existing.get(title)
+              action = "UPDATE" if page_id else "CREATE"
+              if dry_run:
+                  print(f"[DRY-RUN] {action} page='{title}' from {fp} (book_id={book_id}, page_id={page_id})")
+                  continue
+              if page_id:
+                  api("PUT", f"/pages/{page_id}", {"name": title, "markdown": md})
+              else:
+                  api("POST", "/pages", {"book_id": book_id, "name": title, "markdown": md})
+              print(f"[OK] {action} page='{title}' from {fp}")
+              synced += 1
+
+          print(f"CocoBook sync complete: book={slug} (id={book_id}) files={len(files)} synced={synced} dry_run={dry_run}")
+          PY

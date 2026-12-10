@@ -1,0 +1,173 @@
+# 可复用工作流：薇晓朵私有商业/定制交付打包与私有包库发布
+# 业务边界铁律：严格隔离于文派体系，拒绝 WenPai-org 调用，绝不写入 updates.wenpai.net
+name: Reusable Weixiaoduo Private Delivery
+
+on:
+  workflow_call:
+    inputs:
+      runs_on:
+        description: "Runner 标签（默认 php-8.3）"
+        required: false
+        type: string
+        default: "php-8.3"
+      server_url:
+        description: "FeiCode 地址（默认 https://feicode.com）"
+        required: false
+        type: string
+        default: "https://feicode.com"
+      package_name:
+        description: "交付包名（默认取仓库名）"
+        required: false
+        type: string
+        default: ""
+      include_paths:
+        description: "白名单顶层路径（空格分隔；留空使用安全默认排除规则）"
+        required: false
+        type: string
+        default: ""
+      test_command:
+        description: "可选：打包前执行的测试命令"
+        required: false
+        type: string
+        default: ""
+      build_command:
+        description: "可选：自定义构建命令"
+        required: false
+        type: string
+        default: ""
+    secrets:
+      DELIVERY_TOKEN:
+        description: "具备 Weixiaoduo 包库写权限的 Token（可留空使用 GITHUB_TOKEN）"
+        required: false
+      MATTERMOST_WEBHOOK_URL:
+        description: "可选：Mattermost @joy feibisi 通知 Webhook"
+        required: false
+
+jobs:
+  deliver:
+    runs-on: ${{ inputs.runs_on }}
+    steps:
+      - name: Enforce Weixiaoduo vs WenPai isolation gate
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          if [ "$REPO_OWNER" = "WenPai-org" ] || [ "$REPO_OWNER" = "WenPai-cn" ]; then
+            echo "ERROR: Isolation violation: Weixiaoduo commercial delivery workflow cannot run in WenPai org ($REPO_OWNER)." >&2
+            exit 1
+          fi
+          echo "Isolation check OK: owner=$REPO_OWNER"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Optional test & build
+        env:
+          TEST_CMD: ${{ inputs.test_command }}
+          BUILD_CMD: ${{ inputs.build_command }}
+        run: |
+          if [ -n "$TEST_CMD" ]; then
+            echo "Running test_command..."
+            bash -lc "$TEST_CMD"
+          fi
+          if [ -n "$BUILD_CMD" ]; then
+            echo "Running build_command..."
+            bash -lc "$BUILD_CMD"
+          fi
+
+      - name: Package clean delivery archive & manifest
+        id: pkg
+        env:
+          RAW_NAME: ${{ inputs.package_name }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          REF_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+          INCLUDE_PATHS: ${{ inputs.include_paths }}
+        run: |
+          set -euo pipefail
+          SLUG="${RAW_NAME:-$REPO_NAME}"
+          VER="${REF_NAME#v}"
+          STAGE="/tmp/wxd-delivery-stage/$SLUG"
+          OUT="/tmp/wxd-delivery-out"
+          rm -rf "$STAGE" "$OUT"
+          mkdir -p "$STAGE" "$OUT"
+          if [ -n "$INCLUDE_PATHS" ]; then
+            for p in $INCLUDE_PATHS; do
+              [ -e "$p" ] && cp -a "$p" "$STAGE/"
+            done
+          else
+            rsync -a \
+              --exclude='.git' --exclude='.github' --exclude='.forgejo' \
+              --exclude='node_modules' --exclude='tests' --exclude='.env*' \
+              --exclude='*.log' --exclude='.DS_Store' \
+              ./ "$STAGE/"
+          fi
+          ZIP="$OUT/${SLUG}-${VER}.zip"
+          (cd /tmp/wxd-delivery-stage && zip -rq "$ZIP" "$SLUG")
+          SHA256=$(sha256sum "$ZIP" | awk '{print $1}')
+          SIZE=$(stat -c%s "$ZIP" 2>/dev/null || stat -f%z "$ZIP")
+          echo "${SHA256}  ${SLUG}-${VER}.zip" > "$OUT/${SLUG}-${VER}.zip.sha256"
+          cat > "$OUT/delivery-manifest.json" <<JSON
+          {
+            "schema_version": 1,
+            "tenant": "feibisi",
+            "channel": "weixiaoduo-private-delivery",
+            "package": "${SLUG}",
+            "version": "${VER}",
+            "commit": "${COMMIT_SHA}",
+            "file": "${SLUG}-${VER}.zip",
+            "sha256": "${SHA256}",
+            "size_bytes": ${SIZE},
+            "built_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          }
+          JSON
+          echo "slug=$SLUG" >> "$GITHUB_OUTPUT"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
+          ls -lh "$OUT"
+
+      - name: Upload to private Forgejo Generic Packages (compatible with wei-account bridge)
+        env:
+          SERVER_URL: ${{ inputs.server_url }}
+          OWNER: ${{ github.repository_owner }}
+          TOKEN: ${{ secrets.DELIVERY_TOKEN || github.token }}
+          SLUG: ${{ steps.pkg.outputs.slug }}
+          VER: ${{ steps.pkg.outputs.version }}
+        run: |
+          set -euo pipefail
+          BASE="${SERVER_URL%/}/api/packages/${OWNER}/generic/${SLUG}/${VER}"
+          for f in "${SLUG}-${VER}.zip" "${SLUG}-${VER}.zip.sha256" "delivery-manifest.json"; do
+            curl --noproxy '*' -fsS -X PUT \
+              -H "Authorization: token ${TOKEN}" \
+              --upload-file "/tmp/wxd-delivery-out/${f}" \
+              "${BASE}/${f}"
+            echo "Uploaded: ${BASE}/${f}"
+          done
+
+      - name: Optional Mattermost @joy notification
+        if: ${{ secrets.MATTERMOST_WEBHOOK_URL != '' }}
+        env:
+          WEBHOOK: ${{ secrets.MATTERMOST_WEBHOOK_URL }}
+          REPO: ${{ github.repository }}
+          SLUG: ${{ steps.pkg.outputs.slug }}
+          VER: ${{ steps.pkg.outputs.version }}
+          SHA256: ${{ steps.pkg.outputs.sha256 }}
+          SERVER_URL: ${{ inputs.server_url }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          text = (
+              f"**[薇晓朵私有交付发版]** `{os.environ['REPO']}` `{os.environ['VER']}` 已打包入库\n"
+              f"- 包名：`{os.environ['SLUG']}`\n"
+              f"- SHA-256：`{os.environ['SHA256'][:16]}...`\n"
+              f"- 私有制品库：{os.environ['SERVER_URL']}/{os.environ['OWNER']}/-/packages/generic/{os.environ['SLUG']}/{os.environ['VER']}"
+          )
+          req = urllib.request.Request(
+              os.environ["WEBHOOK"],
+              data=json.dumps({"text": text}).encode("utf-8"),
+              headers={"Content-Type": "application/json"},
+              method="POST",
+          )
+          with urllib.request.urlopen(req, timeout=15) as r:
+              print("Mattermost notified:", r.status)
+          PY

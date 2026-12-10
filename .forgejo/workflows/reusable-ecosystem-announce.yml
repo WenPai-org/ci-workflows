@@ -1,0 +1,156 @@
+# 可复用工作流：三司全生态跨项目发版播报（Mattermost @joy + 可选赛博论坛 meta.cyberforums.com）
+# 适用场景：任意 Go / TS / Python / Rust / WP / 字体 / 图标项目打 Tag 发版时统一对外/对内同步
+name: Reusable Ecosystem Release Announce
+
+on:
+  workflow_call:
+    inputs:
+      runs_on:
+        description: "Runner 标签（默认 ubuntu-latest）"
+        required: false
+        type: string
+        default: "ubuntu-latest"
+      tenant:
+        description: "业务线标签：wenpai | feibisi | modiqi | platform"
+        required: true
+        type: string
+      product_name:
+        description: "产品中文名（默认取仓库名）"
+        required: false
+        type: string
+        default: ""
+      docs_url:
+        description: "可选：可书文档链接（如 https://docs.cocobook.com/books/...）"
+        required: false
+        type: string
+        default: ""
+      prod_url:
+        description: "可选：线上产品地址"
+        required: false
+        type: string
+        default: ""
+      release_notes:
+        description: "可选：发版要点（留空自动读取最近 10 条提交摘要）"
+        required: false
+        type: string
+        default: ""
+      publish_forum:
+        description: "是否同步发帖到赛博论坛 meta.cyberforums.com（默认 false）"
+        required: false
+        type: boolean
+        default: false
+      forum_url:
+        description: "论坛根地址（默认 https://meta.cyberforums.com）"
+        required: false
+        type: string
+        default: "https://meta.cyberforums.com"
+      forum_category_id:
+        description: "可选：赛博论坛目标分类 ID（publish_forum=true 时必填）"
+        required: false
+        type: string
+        default: ""
+    secrets:
+      MATTERMOST_WEBHOOK_URL:
+        description: "可选：Mattermost @joy 频道 Webhook"
+        required: false
+      DISCOURSE_API_KEY:
+        description: "可选：赛博论坛 Discourse API Key"
+        required: false
+      DISCOURSE_API_USERNAME:
+        description: "可选：赛博论坛发帖用户名（默认 system 或发布账号）"
+        required: false
+
+jobs:
+  announce:
+    runs-on: ${{ inputs.runs_on }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 20
+
+      - name: Broadcast release summary
+        env:
+          TENANT: ${{ inputs.tenant }}
+          PRODUCT_NAME: ${{ inputs.product_name }}
+          DOCS_URL: ${{ inputs.docs_url }}
+          PROD_URL: ${{ inputs.prod_url }}
+          RELEASE_NOTES: ${{ inputs.release_notes }}
+          PUBLISH_FORUM: ${{ inputs.publish_forum }}
+          FORUM_URL: ${{ inputs.forum_url }}
+          FORUM_CAT: ${{ inputs.forum_category_id }}
+          MM_WEBHOOK: ${{ secrets.MATTERMOST_WEBHOOK_URL }}
+          D_KEY: ${{ secrets.DISCOURSE_API_KEY }}
+          D_USER: ${{ secrets.DISCOURSE_API_USERNAME }}
+          REPO: ${{ github.repository }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, urllib.request
+
+          tenant = os.environ["TENANT"].strip()
+          if tenant not in ("wenpai", "feibisi", "modiqi", "platform"):
+              raise SystemExit(f"Invalid tenant: {tenant}")
+
+          repo = os.environ["REPO"]
+          name = os.environ["PRODUCT_NAME"].strip() or repo.split("/")[-1]
+          ref = os.environ["REF_NAME"]
+          sha = os.environ["SHA"][:10]
+          notes = os.environ["RELEASE_NOTES"].strip()
+          if not notes:
+              log = subprocess.check_output(
+                  ["git", "log", "-n", "8", "--pretty=format:- %s (%h)"], text=True
+              ).strip()
+              notes = log or f"- 版本 {ref} ({sha})"
+
+          links = [f"- 代码仓库：https://feicode.com/{repo}/releases/tag/{ref}"]
+          if os.environ["PROD_URL"].strip():
+              links.append(f"- 线上服务：{os.environ['PROD_URL'].strip()}")
+          if os.environ["DOCS_URL"].strip():
+              links.append(f"- 配套文档：{os.environ['DOCS_URL'].strip()}")
+
+          body = (
+              f"### [{tenant}] {name} {ref} 已发布\n\n"
+              + "\n".join(links)
+              + f"\n\n#### 变更摘要\n{notes}\n"
+          )
+
+          mm = os.environ.get("MM_WEBHOOK", "").strip()
+          if mm:
+              req = urllib.request.Request(
+                  mm,
+                  data=json.dumps({"text": body}).encode("utf-8"),
+                  headers={"Content-Type": "application/json"},
+                  method="POST",
+              )
+              with urllib.request.urlopen(req, timeout=15) as r:
+                  print("Mattermost status:", r.status)
+          else:
+              print("Mattermost webhook not configured; summary preview:\n" + body)
+
+          if os.environ.get("PUBLISH_FORUM", "false").lower() == "true":
+              d_key = os.environ.get("D_KEY", "").strip()
+              d_user = os.environ.get("D_USER", "").strip()
+              cat = os.environ.get("FORUM_CAT", "").strip()
+              if not (d_key and d_user and cat):
+                  raise SystemExit("publish_forum=true requires DISCOURSE_API_KEY, DISCOURSE_API_USERNAME, and forum_category_id")
+              f_url = os.environ["FORUM_URL"].rstrip("/") + "/posts.json"
+              payload = {
+                  "title": f"{name} {ref} 版本发布说明",
+                  "raw": body,
+                  "category": int(cat),
+              }
+              req = urllib.request.Request(
+                  f_url,
+                  data=json.dumps(payload).encode("utf-8"),
+                  headers={
+                      "Content-Type": "application/json",
+                      "Api-Key": d_key,
+                      "Api-Username": d_user,
+                  },
+                  method="POST",
+              )
+              with urllib.request.urlopen(req, timeout=20) as r:
+                  print("CyberForums post created:", r.status)
+          PY
