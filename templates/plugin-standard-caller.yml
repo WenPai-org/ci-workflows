@@ -1,0 +1,15 @@
+name: WenPai Plugin Standard CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  standard-gate:
+    uses: WenPai-org/ci-workflows/.forgejo/workflows/plugin-standard.yml@main
+    with:
+      plugin_slug: your-plugin-slug
+      run_phpcs: false
+      run_phpstan: false

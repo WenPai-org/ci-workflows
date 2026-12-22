@@ -1,0 +1,282 @@
+rules:
+  - id: wp-ajax-missing-auth-or-nonce
+    languages:
+      - php
+    severity: ERROR
+    message: >-
+      检测到 wp_ajax_* 回调缺少权限校验（current_user_can）或 Nonce 校验（check_ajax_referer / wp_verify_nonce）。
+      管理端 AJAX 写操作必须同时校验当前用户能力与请求 Nonce，防止低权限用户越权或跨站请求伪造。
+    metadata:
+      category: security
+      technology:
+        - wordpress
+        - php
+      cwe:
+        - "CWE-352: Cross-Site Request Forgery (CSRF)"
+        - "CWE-862: Missing Authorization"
+      owasp:
+        - "A01:2021 - Broken Access Control"
+      confidence: HIGH
+    pattern-either:
+      - patterns:
+          - pattern: |
+              add_action($HOOK, function(...) {
+                ...
+              }, ...);
+          - metavariable-regex:
+              metavariable: $HOOK
+              regex: ^['"]wp_ajax_(?!nopriv_)[a-zA-Z0-9_-]+['"]$
+          - pattern-not: |
+              add_action($HOOK, function(...) {
+                ...
+                <... current_user_can(...) ...>
+                ...
+              }, ...);
+          - pattern-not: |
+              add_action($HOOK, function(...) {
+                ...
+                <... is_super_admin(...) ...>
+                ...
+              }, ...);
+      - patterns:
+          - pattern: |
+              add_action($HOOK, function(...) {
+                ...
+              }, ...);
+          - metavariable-regex:
+              metavariable: $HOOK
+              regex: ^['"]wp_ajax_(?!nopriv_)[a-zA-Z0-9_-]+['"]$
+          - pattern-not: |
+              add_action($HOOK, function(...) {
+                ...
+                <... check_ajax_referer(...) ...>
+                ...
+              }, ...);
+          - pattern-not: |
+              add_action($HOOK, function(...) {
+                ...
+                <... wp_verify_nonce(...) ...>
+                ...
+              }, ...);
+      - patterns:
+          - pattern: |
+              function $FUNC(...) {
+                ...
+              }
+          - metavariable-regex:
+              metavariable: $FUNC
+              regex: ^(?:wp_ajax_(?!nopriv_)|ajax_(?!verify|check|guard)|handle_ajax_)[a-zA-Z0-9_]+$
+          - pattern-not: |
+              function $FUNC(...) {
+                ...
+                <... current_user_can(...) ...>
+                ...
+              }
+          - pattern-not: |
+              function $FUNC(...) {
+                ...
+                <... is_super_admin(...) ...>
+                ...
+              }
+      - patterns:
+          - pattern: |
+              function $FUNC(...) {
+                ...
+              }
+          - metavariable-regex:
+              metavariable: $FUNC
+              regex: ^(?:wp_ajax_(?!nopriv_)|ajax_(?!verify|check|guard)|handle_ajax_)[a-zA-Z0-9_]+$
+          - pattern-not: |
+              function $FUNC(...) {
+                ...
+                <... check_ajax_referer(...) ...>
+                ...
+              }
+          - pattern-not: |
+              function $FUNC(...) {
+                ...
+                <... wp_verify_nonce(...) ...>
+                ...
+              }
+
+  - id: wp-rest-permissive-permission-callback
+    languages:
+      - php
+    severity: WARNING
+    message: >-
+      register_rest_route 使用了宽松的 __return_true（或恒真闭包）作为 permission_callback，且未显式声明公开只读端点。
+      请改用基于 current_user_can() 的权限回调；若确属公开只读接口，请在路由数组中显式声明 'wenpai_public_readonly' => true 或添加 nosemgrep 审计注释。
+    metadata:
+      category: security
+      technology:
+        - wordpress
+        - php
+      cwe:
+        - "CWE-862: Missing Authorization"
+      owasp:
+        - "A01:2021 - Broken Access Control"
+      confidence: HIGH
+    patterns:
+      - pattern-either:
+          - pattern: |
+              register_rest_route($NS, $ROUTE, [
+                ...,
+                'permission_callback' => '__return_true',
+                ...
+              ], ...)
+          - pattern: |
+              register_rest_route($NS, $ROUTE, [
+                ...,
+                [
+                  ...,
+                  'permission_callback' => '__return_true',
+                  ...
+                ],
+                ...
+              ], ...)
+          - pattern: |
+              register_rest_route($NS, $ROUTE, [
+                ...,
+                'permission_callback' => function(...) {
+                  return true;
+                },
+                ...
+              ], ...)
+          - pattern: |
+              register_rest_route($NS, $ROUTE, [
+                ...,
+                'permission_callback' => fn(...) => true,
+                ...
+              ], ...)
+      - pattern-not: |
+          register_rest_route($NS, $ROUTE, [
+            ...,
+            'wenpai_public_readonly' => true,
+            ...
+          ], ...)
+      - pattern-not: |
+          register_rest_route($NS, $ROUTE, [
+            ...,
+            [
+              ...,
+              'wenpai_public_readonly' => true,
+              ...
+            ],
+            ...
+          ], ...)
+
+  - id: wp-wpdb-direct-interpolation
+    languages:
+      - php
+    severity: ERROR
+    message: >-
+      检测到 $wpdb 查询方法直接拼接或插值变量而未包裹 $wpdb->prepare()。
+      所有包含动态参数的数据库查询必须通过 $wpdb->prepare() 进行参数化绑定，防止 SQL 注入。
+    metadata:
+      category: security
+      technology:
+        - wordpress
+        - php
+      cwe:
+        - "CWE-89: Improper Neutralization of Special Elements used in an SQL Command ('SQL Injection')"
+      owasp:
+        - "A03:2021 - Injection"
+      confidence: HIGH
+    patterns:
+      - metavariable-regex:
+          metavariable: $METHOD
+          regex: ^(query|get_results|get_var|get_row|get_col)$
+      - pattern-not: $DB->$METHOD($DB->prepare(...), ...)
+      - pattern-either:
+          - pattern: $DB->$METHOD($LEFT . $RIGHT, ...)
+          - pattern: $DB->$METHOD(sprintf(...), ...)
+          - patterns:
+              - pattern: |
+                  $SQL = $LEFT . $RIGHT;
+                  ...
+                  $DB->$METHOD($SQL, ...);
+              - pattern-not: |
+                  $SQL = $DB->prepare(...);
+                  ...
+                  $DB->$METHOD($SQL, ...);
+          - patterns:
+              - pattern: $DB->$METHOD($QUERY, ...)
+              - pattern-regex: ->\s*(?:query|get_results|get_var|get_row|get_col)\s*\(\s*"[^"\n]*\$(?:\{(?!wpdb->)(?!this->wpdb->)[a-zA-Z_]|(?!wpdb\b)[a-zA-Z_][a-zA-Z0-9_]*(?!->prefix\b))
+
+  - id: wp-unescaped-superglobal-echo
+    languages:
+      - php
+    severity: ERROR
+    mode: taint
+    message: >-
+      检测到直接输出超全局变量（$_GET / $_POST / $_REQUEST / $_COOKIE）且未经 WordPress 输出转义函数处理。
+      输出前必须根据上下文调用 esc_html()、esc_attr()、esc_url()、esc_js() 或 wp_kses_post()，防止反射型或存储型 XSS。
+    metadata:
+      category: security
+      technology:
+        - wordpress
+        - php
+      cwe:
+        - "CWE-79: Improper Neutralization of Input During Web Page Generation ('Cross-site Scripting')"
+      owasp:
+        - "A03:2021 - Injection"
+      confidence: HIGH
+    pattern-sources:
+      - pattern: $_GET
+      - pattern: $_GET[...]
+      - pattern: $_POST
+      - pattern: $_POST[...]
+      - pattern: $_REQUEST
+      - pattern: $_REQUEST[...]
+      - pattern: $_COOKIE
+      - pattern: $_COOKIE[...]
+    pattern-sanitizers:
+      - pattern: esc_html(...)
+      - pattern: esc_attr(...)
+      - pattern: esc_url(...)
+      - pattern: esc_js(...)
+      - pattern: esc_textarea(...)
+      - pattern: wp_kses(...)
+      - pattern: wp_kses_post(...)
+      - pattern: wp_json_encode(...)
+      - pattern: absint(...)
+      - pattern: intval(...)
+      - pattern: (int) $X
+      - pattern: (float) $X
+      - pattern: (bool) $X
+    pattern-sinks:
+      - pattern: echo $SINK;
+      - pattern: print $SINK;
+      - pattern: printf($SINK, ...);
+
+  - id: wp-unsafe-unserialize
+    languages:
+      - php
+    severity: ERROR
+    message: >-
+      检测到不安全的 unserialize() 或针对外部输入的 maybe_unserialize() 调用。
+      请优先改用 json_decode($data, true)；若必须兼容历史序列化数组，请显式传入 ['allowed_classes' => false] 阻断 PHP 对象注入。
+    metadata:
+      category: security
+      technology:
+        - wordpress
+        - php
+      cwe:
+        - "CWE-502: Deserialization of Untrusted Data"
+      owasp:
+        - "A08:2021 - Software and Data Integrity Failures"
+      confidence: HIGH
+    pattern-either:
+      - pattern: unserialize($DATA)
+      - patterns:
+          - pattern: unserialize($DATA, $OPTS)
+          - pattern-not: unserialize($DATA, ['allowed_classes' => false])
+      - pattern: maybe_unserialize($_GET[...])
+      - pattern: maybe_unserialize($_POST[...])
+      - pattern: maybe_unserialize($_REQUEST[...])
+      - pattern: maybe_unserialize($_COOKIE[...])
+      - pattern: maybe_unserialize(wp_unslash($_GET[...]))
+      - pattern: maybe_unserialize(wp_unslash($_POST[...]))
+      - pattern: maybe_unserialize(wp_unslash($_REQUEST[...]))
+      - pattern: maybe_unserialize(wp_unslash($_COOKIE[...]))
+      - pattern: maybe_unserialize(wp_remote_retrieve_body(...))
