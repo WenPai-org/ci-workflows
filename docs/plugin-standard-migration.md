@@ -76,7 +76,8 @@ jobs:
 | 输入参数 | 类型 | 默认值 | 用途说明 |
 | --- | --- | --- | --- |
 | `plugin_slug` | `string` | 必填 | 插件目录及包名标识（例如 `wpbee`、`wpcaptcha`） |
-| `kit_version` | `string` | `'0.17.0'` | 期望的 `wenpai-admin-ui` 版本号 |
+| `kit_version` | `string` | `'auto'` | 期望的 `wenpai-admin-ui` 版本号（默认 `auto` 按目标仓 `VERSION` + `VENDOR_MANIFEST.sha256` 校验，兼容显式锁定如 `'0.18.0'`） |
+| `min_kit_version` | `string` | `'0.16.2'` | `kit_version` 为 `auto` 时的最低版本门槛（SemVer 下限，留空不限） |
 | `kit_dir` | `string` | `'lib/wenpai-admin-ui'` | 插件内嵌套件目录路径 |
 | `strict_colors` | `boolean` | `true` | 开启 `--strict-colors` 拦截产品 CSS 裸色值 |
 | `strict_spacing` | `boolean` | `true` | 开启 `--strict-spacing` 拦截手写刻度间距 |
