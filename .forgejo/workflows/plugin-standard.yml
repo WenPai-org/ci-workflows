@@ -10,10 +10,15 @@ on:
         required: true
         type: string
       kit_version:
-        description: "期望的 wenpai-admin-ui 套件版本，单处升级即可同步全部接入仓库"
+        description: "期望的 wenpai-admin-ui 套件版本：默认 'auto'（按目标仓自身 VERSION 与 VENDOR_MANIFEST.sha256 校验，受 min_kit_version 下限保护）；也可显式锁定精确版本号（如 '0.18.0'）"
         required: false
         type: string
-        default: '0.17.0'
+        default: 'auto'
+      min_kit_version:
+        description: "kit_version 为 auto（或空）时允许的最低 wenpai-admin-ui 版本门槛（SemVer 下限，留空不设下限）"
+        required: false
+        type: string
+        default: '0.16.2'
       kit_dir:
         description: "内置 wenpai-admin-ui 套件目录相对路径"
         required: false
@@ -86,6 +91,7 @@ jobs:
       PYTHONDONTWRITEBYTECODE: '1'
       PLUGIN_SLUG: ${{ inputs.plugin_slug }}
       WENPAI_KIT_VERSION: ${{ inputs.kit_version }}
+      WENPAI_MIN_KIT_VERSION: ${{ inputs.min_kit_version }}
       WENPAI_KIT_DIR: ${{ inputs.kit_dir }}
       COMPOSER_CACHE_DIR: /var/cache/wenpai-ci/composer
       npm_config_cache: /var/cache/wenpai-ci/npm
@@ -163,19 +169,32 @@ jobs:
           from pathlib import Path
 
           kit = Path(os.environ["WENPAI_KIT_DIR"])
-          want = os.environ.get("WENPAI_KIT_VERSION", "").strip()
+          want = os.environ.get("WENPAI_KIT_VERSION", "auto").strip()
+          min_want = os.environ.get("WENPAI_MIN_KIT_VERSION", "0.16.2").strip()
           bad = []
           if not kit.is_dir():
               print(f"::error::缺少套件目录 {kit}（请使用套件 scripts/vendor-into-plugin.sh 同步）")
               sys.exit(1)
 
+          ver_re = re.compile(r"\d+\.\d+\.\d+(?:\.\d+)?")
           ver = (kit / "VERSION").read_text(encoding="utf-8").strip() if (kit / "VERSION").is_file() else ""
-          if not re.fullmatch(r"\d+\.\d+\.\d+(\.\d+)?", ver):
+          ver_ok = bool(ver_re.fullmatch(ver))
+          if not ver_ok:
               bad.append(f"VERSION 格式非法: {ver!r}")
-          if want and ver != want:
-              bad.append(f"VERSION={ver} 与期望版本 kit_version={want} 不一致")
+          vt = tuple(int(x) for x in ver.split(".")) if ver_ok else (0,)
 
-          vt = tuple(int(x) for x in ver.split(".")) if re.fullmatch(r"[\d.]+", ver) else (0,)
+          is_auto = (not want) or (want.lower() == "auto")
+          if is_auto:
+              if min_want:
+                  if not ver_re.fullmatch(min_want):
+                      bad.append(f"min_kit_version 格式非法: {min_want!r}")
+                  elif ver_ok:
+                      min_t = tuple(int(x) for x in min_want.split("."))
+                      if vt < min_t:
+                          bad.append(f"VERSION={ver} 低于最低版本门槛 min_kit_version={min_want}")
+          else:
+              if ver_ok and ver != want:
+                  bad.append(f"VERSION={ver} 与期望版本 kit_version={want} 不一致")
           need = [
               "VERSION", "LICENSE", "VENDOR_MANIFEST.sha256", "php/load.php",
               "php/class-wenpai-admin-loader.php", "php/class-wenpai-admin-shell.php",
@@ -256,7 +275,8 @@ jobs:
               print(f"::error::{msg}")
           if bad:
               sys.exit(1)
-          print(f">>> kit {kit} VERSION={ver} 完整性与 VENDOR_MANIFEST.sha256 校验通过")
+          mode_label = f"auto(min>={min_want or 'none'})" if is_auto else f"exact={want}"
+          print(f">>> kit {kit} VERSION={ver} [{mode_label}] 完整性与 VENDOR_MANIFEST.sha256 校验通过")
           PY
 
       - name: 6. wenpai-admin-lint 后台 UI 规范检查
